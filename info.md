@@ -2,7 +2,7 @@
 
 Русскоязычный форк для совместимости старого AppDaemon backend NSPanel Lovelace UI с актуальными версиями Home Assistant и AppDaemon.
 
-Ветка с основными исправлениями: `spawnax-ha-compat`.
+Основные исправления публикуются в `main`.
 
 Что входит в исправления:
 
