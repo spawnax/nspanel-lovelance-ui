@@ -137,6 +137,56 @@ class NsPanelLovelaceUI:
     self.api.log("Send Message from Tasmota: %s", msg) #, level="DEBUG"
     self.mqtt.mqtt_publish(self.config["panelSendTopic"], msg)
 
+  def get_entity_attr(self, entity, attr, default=None):
+    attributes = getattr(entity, "attributes", {}) or {}
+    return attributes.get(attr, default)
+
+  def get_weather_forecast(self, entity_id, entity):
+    forecast = self.get_entity_attr(entity, "forecast", []) or []
+    if len(forecast) >= 2:
+      return forecast
+
+    try:
+      result = self.api.call_service(
+        "weather/get_forecasts",
+        entity_id=entity_id,
+        type="daily",
+        return_result=True,
+      )
+    except TypeError:
+      try:
+        result = self.api.call_service(
+          "weather/get_forecasts",
+          entity_id=entity_id,
+          type="daily",
+        )
+      except Exception as err:
+        self.api.log(f"Unable to fetch weather forecast via service: {err}", level="WARNING")
+        return forecast
+    except Exception as err:
+      self.api.log(f"Unable to fetch weather forecast via service: {err}", level="WARNING")
+      return forecast
+
+    if isinstance(result, dict):
+      service_forecast = (
+        result.get("result", {}).get("response", {}).get(entity_id, {}).get("forecast")
+        or result.get("response", {}).get(entity_id, {}).get("forecast")
+        or result.get(entity_id, {}).get("forecast")
+        or result.get("forecast")
+        or []
+      )
+      if isinstance(service_forecast, list):
+        return service_forecast
+
+    return forecast
+
+  def format_weekday(self, raw_datetime):
+    raw_datetime = datetime.datetime.fromisoformat(raw_datetime)
+    global babel_spec
+    if babel_spec is not None:
+      return babel.dates.format_date(raw_datetime, "E", locale=self.config["locale"])
+    return raw_datetime.strftime("%a")
+
   def update_time(self, kwargs):
     time = datetime.datetime.now().strftime(self.config["timeFormat"])
     self.send_mqtt_msg(f"time,{time}")
@@ -184,17 +234,22 @@ class NsPanelLovelaceUI:
       'windy-variant': 25
     }
 
-    o1 = we.attributes.forecast[0]['datetime']
-    o1 = datetime.datetime.fromisoformat(o1)
-    o1 = babel.dates.format_date(o1, "E", locale=self.config["locale"])
-    i1 = weathericons[we.attributes.forecast[0]['condition']]
-    u1 = we.attributes.forecast[0]['temperature']
-    o2 = we.attributes.forecast[1]['datetime']
-    o2 = datetime.datetime.fromisoformat(o2)
-    o2 = babel.dates.format_date(o2, "E", locale=self.config["locale"])
-    i2 = weathericons[we.attributes.forecast[1]['condition']]
-    u2 = we.attributes.forecast[1]['temperature']
-    self.send_mqtt_msg(f"weatherUpdate,?{weathericons[we.state]}?{we.attributes.temperature}{unit}?{26}?{we.attributes.humidity} %?{o1}?{i1}?{u1}?{o2}?{i2}?{u2}")
+    forecast = self.get_weather_forecast(self.config["weatherEntity"], we)
+    if len(forecast) < 2:
+      self.api.log("Weather forecast is unavailable for screensaver", level="WARNING")
+      return
+
+    o1 = self.format_weekday(forecast[0]['datetime'])
+    i1 = weathericons.get(forecast[0].get('condition'), 11)
+    u1 = forecast[0].get('temperature', "")
+    o2 = self.format_weekday(forecast[1]['datetime'])
+    i2 = weathericons.get(forecast[1].get('condition'), 11)
+    u2 = forecast[1].get('temperature', "")
+    current_temperature = self.get_entity_attr(we, "temperature", "")
+    current_humidity = self.get_entity_attr(we, "humidity", "")
+    self.send_mqtt_msg(
+      f"weatherUpdate,?{weathericons.get(we.state, 11)}?{current_temperature}{unit}?{26}?{current_humidity} %?{o1}?{i1}?{u1}?{o2}?{i2}?{u2}"
+    )
 
   def scale(self, val, src, dst):
     """
@@ -240,8 +295,15 @@ class NsPanelLovelaceUI:
     if(btype == "colorTempSlider"):
       entity = self.api.get_entity(entity_id)
       #scale 0-100 from slider to color range of lamp
-      color_val = self.scale(int(optVal), (0, 100), (entity.attributes.min_mireds, entity.attributes.max_mireds))
-      self.api.get_entity(entity_id).call_service("turn_on", color_temp=color_val)
+      color_val = self.scale(
+        int(optVal),
+        (0, 100),
+        (
+          self.get_entity_attr(entity, "min_mireds", 153),
+          self.get_entity_attr(entity, "max_mireds", 500),
+        ),
+      )
+      self.api.get_entity(entity_id).call_service("turn_on", color_temp=int(color_val))
 
     if(btype == "colorWheel"):
       self.api.log(optVal)
@@ -366,7 +428,7 @@ class NsPanelLovelaceUI:
     if not self.api.entity_exists(item):
       return f",text,{item},11,17299,Not found check, apps.yaml"
     entity = self.api.get_entity(item)
-    name = entity.attributes.friendly_name
+    name = self.get_entity_attr(entity, "friendly_name", item)
 
     if item_type == "cover":
       return f",shutter,{item},0,17299,{name},"
@@ -375,13 +437,15 @@ class NsPanelLovelaceUI:
       switch_val = 1 if entity.state == "on" else 0
       icon_color = 17299
 
-      if "rgb_color" in entity.attributes:
-        color = entity.attributes.rgb_color
-        if "brightness" in entity.attributes:
-          color = rgb_brightness(color, entity.attributes.brightness)
+      rgb_color = self.get_entity_attr(entity, "rgb_color")
+      brightness = self.get_entity_attr(entity, "brightness")
+      if rgb_color:
+        color = rgb_color
+        if brightness:
+          color = rgb_brightness(color, brightness)
         icon_color = rgb_dec565(color)
-      elif "brightness" in entity.attributes:
-        color = rgb_brightness([253, 216, 53], entity.attributes.brightness)
+      elif brightness:
+        color = rgb_brightness([253, 216, 53], brightness)
         icon_color = rgb_dec565(color)
 
       return f",{item_type},{item},1,{icon_color},{name},{switch_val}"
@@ -403,12 +467,11 @@ class NsPanelLovelaceUI:
         "temperature": 2,
         "power": 4
       }
-      if "device_class" in entity.attributes:
-        if entity.attributes.device_class in icon_mapping:
-          icon_id = icon_mapping[entity.attributes.device_class]
-      
-      if "unit_of_measurement" in entity.attributes:
-        unit_of_measurement = entity.attributes.unit_of_measurement
+      device_class = self.get_entity_attr(entity, "device_class")
+      if device_class in icon_mapping:
+        icon_id = icon_mapping[device_class]
+
+      unit_of_measurement = self.get_entity_attr(entity, "unit_of_measurement", "")
 
       value = entity.state + " " + unit_of_measurement
       return f",text,{item},{icon_id},17299,{name},{value}"
@@ -437,7 +500,7 @@ class NsPanelLovelaceUI:
       return f"entityUpd,{item},Not found,220,220,Not found,150,300,5"
 
     entity       = self.api.get_entity(item)
-    heading      = entity.attributes.friendly_name
+    heading      = self.get_entity_attr(entity, "friendly_name", item)
     current_temp = int(self.get_safe_ha_attribute(entity.attributes, "current_temperature", 0)*10)
     dest_temp    = int(self.get_safe_ha_attribute(entity.attributes, "temperature", 0)*10)
     status       = self.get_safe_ha_attribute(entity.attributes, "hvac_action", "")
@@ -500,21 +563,19 @@ class NsPanelLovelaceUI:
       return f"entityUpd,|{item}|Not found|11|Please check your|apps.yaml in AppDaemon|50|11"
 
     entity       = self.api.get_entity(item)
-    heading      = entity.attributes.friendly_name
+    heading      = self.get_entity_attr(entity, "friendly_name", item)
     icon         = 0
     title        = ""
     author       = ""
     volume       = 0
     #iconplaypause = 9
-    if "media_content_type" in entity.attributes:
-      if entity.attributes.media_content_type == "music":
-        icon = 5
-    if "media_title" in entity.attributes:
-      title  = entity.attributes.media_title
-    if "media_artist" in entity.attributes:
-      author = entity.attributes.media_artist
-    if "volume_level" in entity.attributes:
-      volume = int(entity.attributes.volume_level*100)
+    if self.get_entity_attr(entity, "media_content_type") == "music":
+      icon = 5
+    title = self.get_entity_attr(entity, "media_title", "")
+    author = self.get_entity_attr(entity, "media_artist", "")
+    volume_level = self.get_entity_attr(entity, "volume_level")
+    if volume_level is not None:
+      volume = int(volume_level*100)
 
     if entity.state == "playing":
       iconplaypause = 8
@@ -531,41 +592,55 @@ class NsPanelLovelaceUI:
 
       icon_color = 17299
 
-      if "rgb_color" in entity.attributes:
-        color = entity.attributes.rgb_color
-        if "brightness" in entity.attributes:
-          color = rgb_brightness(color, entity.attributes.brightness)
+      rgb_color = self.get_entity_attr(entity, "rgb_color")
+      brightness_value = self.get_entity_attr(entity, "brightness")
+      if rgb_color:
+        color = rgb_color
+        if brightness_value:
+          color = rgb_brightness(color, brightness_value)
         icon_color = rgb_dec565(color)
-      elif "brightness" in entity.attributes:
-        color = rgb_brightness([253, 216, 53], entity.attributes.brightness)
+      elif brightness_value:
+        color = rgb_brightness([253, 216, 53], brightness_value)
         icon_color = rgb_dec565(color)
 
       brightness = "disable"
       color_temp = "disable"
       color = "disable"
+      supported_color_modes = self.get_entity_attr(entity, "supported_color_modes", []) or []
       # scale 0-255 brightness from ha to 0-100
       if entity.state == "on":
-        if "brightness" in entity.attributes:
-          brightness = int(self.scale(entity.attributes.brightness,(0,255),(0,100)))
+        if brightness_value:
+          brightness = int(self.scale(brightness_value,(0,255),(0,100)))
         else:
           brightness = "disable"
-        if "color_temp" in entity.attributes.supported_color_modes:
-          if "color_temp" in entity.attributes:
+        if "color_temp" in supported_color_modes:
+          color_temp_value = self.get_entity_attr(entity, "color_temp")
+          if color_temp_value:
             # scale ha color temp range to 0-100
-            color_temp = int(self.scale(entity.attributes.color_temp,(entity.attributes.min_mireds, entity.attributes.max_mireds),(0,100)))
+            color_temp = int(
+              self.scale(
+                color_temp_value,
+                (
+                  self.get_entity_attr(entity, "min_mireds", 153),
+                  self.get_entity_attr(entity, "max_mireds", 500),
+                ),
+                (0,100),
+              )
+            )
           else:
             color_temp = "unknown"
         else:
           color_temp = "disable"
           
-        if "xy" in entity.attributes.supported_color_modes or "rgb" in entity.attributes.supported_color_modes or "rgbw" in entity.attributes.supported_color_modes or "hs" in entity.attributes.supported_color_modes:
+        if "xy" in supported_color_modes or "rgb" in supported_color_modes or "rgbw" in supported_color_modes or "hs" in supported_color_modes:
           color = "enable"
         else:
           color = "disable"
       self.send_mqtt_msg(f"entityUpdateDetail,1,{icon_color},{switch_val},{brightness},{color_temp},{color}")
 
-      if page_type == "popupShutter":
-        pos = self.api.get_entity(entity).attributes.current_position
-        # reverse position for slider
-        pos = 100-pos
-        self.send_mqtt_msg(f"entityUpdateDetail,{pos}")
+    if page_type == "popupShutter":
+      entity = self.api.get_entity(entity)
+      pos = self.get_entity_attr(entity, "current_position", 0)
+      # reverse position for slider
+      pos = 100-pos
+      self.send_mqtt_msg(f"entityUpdateDetail,{pos}")
